@@ -70,6 +70,10 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, tctx *TransformContext, r
 		trace.Action = result.Action
 		*traces = append(*traces, trace)
 
+		if result.Action == ActionRetry {
+			return nil, fmt.Errorf("transform %s request: ActionRetry is only valid from response transforms", t.Name())
+		}
+
 		if result.Action == ActionReject || result.Action == ActionStub {
 			if result.Response != nil {
 				return result.Response, nil
@@ -82,8 +86,12 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, tctx *TransformContext, r
 
 // ProcessResponse runs all response transforms in order (same order as request).
 // Returns a replacement *http.Response if any transform short-circuits
-// (ActionReject or ActionStub). Returns an error if any transform fails.
-func (p *Pipeline) ProcessResponse(ctx context.Context, tctx *TransformContext, req *http.Request, resp *http.Response, traces *[]TransformTrace) (*http.Response, error) {
+// (ActionReject or ActionStub). Returns retry=true if a transform returned
+// ActionRetry, meaning the caller should discard the response and re-send the
+// (now mutated) request upstream; transforms after the retrying one do not
+// run — they see the retried response instead. Returns an error if any
+// transform fails.
+func (p *Pipeline) ProcessResponse(ctx context.Context, tctx *TransformContext, req *http.Request, resp *http.Response, traces *[]TransformTrace) (finalResp *http.Response, retry bool, err error) {
 	for _, t := range p.transforms {
 		start := time.Now()
 		result, err := t.TransformResponse(ctx, tctx, req, resp)
@@ -102,20 +110,24 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, tctx *TransformContext, 
 		if err != nil {
 			trace.Err = err
 			*traces = append(*traces, trace)
-			return nil, fmt.Errorf("transform %s response: %w", t.Name(), err)
+			return nil, false, fmt.Errorf("transform %s response: %w", t.Name(), err)
 		}
 
 		trace.Action = result.Action
 		*traces = append(*traces, trace)
 
+		if result.Action == ActionRetry {
+			return nil, true, nil
+		}
+
 		if result.Action == ActionReject || result.Action == ActionStub {
 			if result.Response != nil {
-				return result.Response, nil
+				return result.Response, false, nil
 			}
-			return forbiddenResponse(req), nil
+			return forbiddenResponse(req), false, nil
 		}
 	}
-	return resp, nil
+	return resp, false, nil
 }
 
 // EmitAudit calls the registered audit callback if one is set.

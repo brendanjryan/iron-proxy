@@ -144,8 +144,9 @@ func TestPipeline_ResponseReject(t *testing.T) {
 	upstreamResp := &http.Response{StatusCode: http.StatusOK, Body: NewBufferedBody(http.NoBody, 0)}
 
 	var traces []TransformTrace
-	resp, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
+	resp, retry, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
 	require.NoError(t, err)
+	require.False(t, retry)
 	require.NotNil(t, resp)
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 }
@@ -159,8 +160,9 @@ func TestPipeline_ResponseContinuePassesThrough(t *testing.T) {
 	upstreamResp := &http.Response{StatusCode: http.StatusOK, Body: NewBufferedBody(http.NoBody, 0)}
 
 	var traces []TransformTrace
-	resp, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
+	resp, retry, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
 	require.NoError(t, err)
+	require.False(t, retry)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Same(t, upstreamResp, resp)
 }
@@ -176,9 +178,52 @@ func TestPipeline_EmptyPipeline(t *testing.T) {
 	require.Nil(t, resp)
 
 	upstreamResp := &http.Response{StatusCode: http.StatusOK, Body: NewBufferedBody(http.NoBody, 0)}
-	resp, err = p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
+	resp, retry, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
 	require.NoError(t, err)
+	require.False(t, retry)
 	require.Same(t, upstreamResp, resp)
+}
+
+func TestPipeline_ResponseRetrySignalsCaller(t *testing.T) {
+	t1 := &stubTransform{
+		name:      "retrier",
+		resResult: &TransformResult{Action: ActionRetry},
+	}
+	t2 := &stubTransform{name: "after"}
+	p := NewPipeline([]Transformer{t1, t2}, BodyLimits{}, testLogger())
+
+	req := httptest.NewRequest("GET", "http://example.com/", nil)
+	wrapBody(req)
+	upstreamResp := &http.Response{StatusCode: http.StatusPaymentRequired, Body: NewBufferedBody(http.NoBody, 0)}
+
+	var traces []TransformTrace
+	resp, retry, err := p.ProcessResponse(context.Background(), &TransformContext{}, req, upstreamResp, &traces)
+	require.NoError(t, err)
+	require.True(t, retry)
+	require.Nil(t, resp)
+	// Transforms after the retrying one do not run; they see the retried response.
+	require.Equal(t, 0, t2.resCalls)
+	require.Len(t, traces, 1)
+	require.Equal(t, ActionRetry, traces[0].Action)
+	// ActionRetry is not a short circuit: the request is re-sent, not denied or stubbed.
+	require.Equal(t, ActionContinue, ShortCircuitAction(traces))
+}
+
+func TestPipeline_RequestRetryIsError(t *testing.T) {
+	t1 := &stubTransform{
+		name:      "bad-retrier",
+		reqResult: &TransformResult{Action: ActionRetry},
+	}
+	p := NewPipeline([]Transformer{t1}, BodyLimits{}, testLogger())
+
+	req := httptest.NewRequest("GET", "http://example.com/", nil)
+	wrapBody(req)
+	var traces []TransformTrace
+	resp, err := p.ProcessRequest(context.Background(), &TransformContext{}, req, &traces)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ActionRetry is only valid from response transforms")
+	require.Nil(t, resp)
+	require.Len(t, traces, 1)
 }
 
 func TestPipeline_Names(t *testing.T) {

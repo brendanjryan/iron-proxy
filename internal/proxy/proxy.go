@@ -64,6 +64,12 @@ type Proxy struct {
 
 const notReadyMessage = "proxy is not ready: awaiting control-plane config"
 
+// maxUpstreamRetries caps how many times response transforms may replay a
+// request upstream via ActionRetry. One retry covers the challenge/response
+// protocols the action exists for (401/402: challenge → credential → retry);
+// anything more likely indicates a transform stuck in a loop.
+const maxUpstreamRetries = 1
+
 // Options configures Proxy construction.
 type Options struct {
 	HTTPAddr   string
@@ -431,8 +437,6 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	upstreamScheme := scheme
 	upstreamHost := host
-	upstreamPath := r.URL.Path
-	upstreamRawPath := r.URL.RawPath
 	upstreamURL := ""
 
 	if mcpServer != nil {
@@ -458,70 +462,136 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 	}
 
-	// Build upstream request. Use r.URL (which transforms may have modified)
-	// rather than r.RequestURI (which is immutable). Preserve RawPath so
-	// percent-encoded reserved characters like %2F survive to the upstream —
-	// some APIs (e.g. GCS object names) treat decoded vs encoded slashes as
-	// distinct path segments.
-	if upstreamURL == "" {
-		upstreamURL = (&url.URL{
-			Scheme:   upstreamScheme,
-			Host:     upstreamHost,
-			Path:     upstreamPath,
-			RawPath:  upstreamRawPath,
-			RawQuery: r.URL.RawQuery,
-		}).String()
-	}
+	// Send the request upstream and run response transforms. A response
+	// transform may return ActionRetry (e.g. after satisfying a payment or
+	// auth challenge by mutating the request), in which case the current
+	// response is discarded, the request pipeline re-runs on the mutated
+	// request, and the request is re-sent — at most maxUpstreamRetries times.
+	var resp, finalResp *http.Response
+	defer func() {
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+	// bodyReplayable records whether the request body survives the first
+	// upstream send. A body a transform buffered can be replayed from the
+	// buffer; a body that streamed straight to the upstream is gone. Must be
+	// captured before StreamingReader() below, which clears the unbuffered
+	// original and makes the two cases indistinguishable.
+	bodyReplayable := false
+	for attempt := 0; ; attempt++ {
+		// Build upstream request. Use r.URL (which transforms may have
+		// modified) rather than r.RequestURI (which is immutable). Preserve
+		// RawPath so percent-encoded reserved characters like %2F survive to
+		// the upstream — some APIs (e.g. GCS object names) treat decoded vs
+		// encoded slashes as distinct path segments.
+		attemptURL := upstreamURL
+		if attemptURL == "" {
+			attemptURL = (&url.URL{
+				Scheme:   upstreamScheme,
+				Host:     upstreamHost,
+				Path:     r.URL.Path,
+				RawPath:  r.URL.RawPath,
+				RawQuery: r.URL.RawQuery,
+			}).String()
+		}
 
-	reqBody := transform.RequireBufferedBody(r.Body)
-	// Check Len() before StreamingReader(), which clears the original reader.
-	reqBodyLen := reqBody.Len()
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, io.NopCloser(reqBody.StreamingReader()))
-	if err != nil {
-		result.Action = transform.ActionContinue
-		result.StatusCode = http.StatusBadGateway
-		result.Err = err
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
-	}
-	copyHeaders(upstreamReq.Header, r.Header)
-	sanitizeUpstreamHeaders(upstreamReq.Header)
-	// If a transform buffered the request body, set ContentLength so the
-	// upstream receives a Content-Length header instead of chunked encoding.
-	// Otherwise, preserve the original Content-Length from the client.
-	if reqBodyLen >= 0 {
-		upstreamReq.ContentLength = int64(reqBodyLen)
-	} else {
-		upstreamReq.ContentLength = r.ContentLength
-	}
-
-	resp, err := p.doUpstream(upstreamReq)
-	if err != nil {
-		if markIfClientCancel(r, err, result) {
+		reqBody := transform.RequireBufferedBody(r.Body)
+		reqBody.Reset()
+		// Check Len() before StreamingReader(), which clears the original reader.
+		reqBodyLen := reqBody.Len()
+		if attempt == 0 {
+			bodyReplayable = reqBodyLen >= 0 || r.ContentLength == 0
+		}
+		upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, attemptURL, io.NopCloser(reqBody.StreamingReader()))
+		if err != nil {
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = err
+			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
-		result.Action = transform.ActionContinue
-		result.StatusCode = http.StatusBadGateway
-		result.Err = err
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
+		copyHeaders(upstreamReq.Header, r.Header)
+		sanitizeUpstreamHeaders(upstreamReq.Header)
+		// If a transform buffered the request body, set ContentLength so the
+		// upstream receives a Content-Length header instead of chunked encoding.
+		// Otherwise, preserve the original Content-Length from the client.
+		if reqBodyLen >= 0 {
+			upstreamReq.ContentLength = int64(reqBodyLen)
+		} else {
+			upstreamReq.ContentLength = r.ContentLength
+		}
 
-	// Wrap response body for lazy buffering by transforms.
-	resp.Body = transform.NewBufferedBody(resp.Body, bodyLimits.MaxResponseBodyBytes)
-
-	// Run response transforms
-	finalResp, err := pl.ProcessResponse(r.Context(), tctx, r, resp, &result.ResponseTransforms)
-	if err != nil {
-		if markIfClientCancel(r, err, result) {
+		resp, err = p.doUpstream(upstreamReq)
+		if err != nil {
+			if markIfClientCancel(r, err, result) {
+				return
+			}
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = err
+			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
-		result.Action = transform.ActionContinue
-		result.StatusCode = http.StatusBadGateway
-		result.Err = err
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
+
+		// Wrap response body for lazy buffering by transforms.
+		resp.Body = transform.NewBufferedBody(resp.Body, bodyLimits.MaxResponseBodyBytes)
+
+		// Run response transforms
+		var retry bool
+		finalResp, retry, err = pl.ProcessResponse(r.Context(), tctx, r, resp, &result.ResponseTransforms)
+		if err != nil {
+			if markIfClientCancel(r, err, result) {
+				return
+			}
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = err
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if !retry {
+			break
+		}
+
+		// A transform requested a retry. Honor it only within the retry
+		// budget and when the request body can be replayed: a body that was
+		// streamed to the upstream without being buffered is gone.
+		if attempt >= maxUpstreamRetries {
+			p.logger.Warn("transform requested upstream retry beyond limit; passing response through",
+				slog.String("host", r.Host), slog.Int("attempt", attempt+1))
+			finalResp = resp
+			break
+		}
+		if !bodyReplayable {
+			p.logger.Warn("transform requested upstream retry but request body is not replayable; passing response through",
+				slog.String("host", r.Host))
+			finalResp = resp
+			break
+		}
+
+		// Re-run request transforms on the mutated request so policy gates
+		// (allowlist) and header-signing transforms apply to the retried
+		// request exactly as they would to a fresh one.
+		resp.Body.Close()
+		resp = nil
+		rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
+		if err != nil {
+			if markIfClientCancel(r, err, result) {
+				return
+			}
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = err
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if rejectResp != nil {
+			result.Action = transform.ShortCircuitAction(result.RequestTransforms)
+			result.StatusCode = rejectResp.StatusCode
+			p.writeResponse(w, rejectResp)
+			return
+		}
 	}
 
 	result.Action = transform.ShortCircuitAction(result.ResponseTransforms)

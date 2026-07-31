@@ -31,6 +31,21 @@ const (
 	// If Response is nil, the proxy falls back to a default 403 Forbidden,
 	// the same as ActionReject.
 	ActionStub
+
+	// ActionRetry (response transforms only) discards the current upstream
+	// response and re-sends the request upstream. Use this when a response
+	// carries a challenge the transform can satisfy by mutating the request —
+	// e.g. acquiring a credential after a 401/402 and retrying with an
+	// Authorization header. The transform must mutate the request in place
+	// before returning ActionRetry and must ensure the request body is
+	// buffered (read it during TransformRequest) so it can be replayed; the
+	// proxy passes the response through unchanged when the body cannot be
+	// replayed. The proxy re-runs the request pipeline on the mutated request
+	// before dialing so policy gates and header-signing transforms apply to
+	// the retried request. At most one retry per request is honored; further
+	// ActionRetry results pass the response through unchanged. Returning
+	// ActionRetry from a request transform is a pipeline error.
+	ActionRetry
 )
 
 // ShortCircuitAction returns the action of the trace that short-circuited the
